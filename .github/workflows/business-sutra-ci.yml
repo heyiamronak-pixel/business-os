@@ -8,6 +8,7 @@ on:
       - phase-2/data-foundation
       - development/phase-completion
       - codex/integrated-development-completion
+      - release/staging-integration
   pull_request:
     branches:
       - main
