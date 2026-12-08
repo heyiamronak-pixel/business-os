@@ -2,12 +2,18 @@ import { emptyDb, type WorkspaceDB } from "@/lib/domain";
 
 export const STORAGE_KEY = "vestra.os.v1";
 let repositoryUser: string | null = null;
-export function setRepositoryUser(userId: string | null) { repositoryUser = userId; }
+// The staging demo is ephemeral and never reads/writes browser account storage.
+let demoState: PersistedState | null = null;
+export function startDemoRepository(state: PersistedState) { demoState = state; }
+export function stopDemoRepository() { demoState = null; }
+export function setRepositoryUser(userId: string | null) { demoState = null; repositoryUser = userId; }
 export function repositoryKey() { return repositoryUser ? `${STORAGE_KEY}.account.${repositoryUser}` : STORAGE_KEY; }
 export function saveBeforeRestore(state: PersistedState) {
+  if (demoState) throw new Error("Cloud restore is unavailable in demo mode.");
   window.localStorage.setItem(`${repositoryKey()}.before-restore`, JSON.stringify(state));
 }
 export function replaceLocalWorkspace(state: PersistedState) {
+  if (demoState) throw new Error("Cloud restore is unavailable in demo mode.");
   window.localStorage.setItem(repositoryKey(), JSON.stringify(state));
 }
 
@@ -68,6 +74,7 @@ function migrate(raw: unknown): PersistedState {
 
 export const localRepository: Repository = {
   load() {
+    if (demoState) return demoState;
     if (typeof window === "undefined") return { db: emptyDb(), currentBusinessId: null };
     try {
       const raw = window.localStorage.getItem(repositoryKey());
@@ -78,6 +85,7 @@ export const localRepository: Repository = {
     }
   },
   save(state) {
+    if (demoState) { demoState = state; return; }
     if (typeof window === "undefined") return;
     try {
       window.localStorage.setItem(repositoryKey(), JSON.stringify(state));
@@ -86,6 +94,7 @@ export const localRepository: Repository = {
     }
   },
   clear() {
+    if (demoState) { demoState = { db: emptyDb(), currentBusinessId: null }; return; }
     if (typeof window === "undefined") return;
     window.localStorage.removeItem(repositoryKey());
   },

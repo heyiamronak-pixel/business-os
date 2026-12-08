@@ -17,3 +17,5 @@ No actual customer data should be used until those gates are complete.
 
 PWA manifest and icon assets added; service worker deliberately does not cache business data.
 Verify installation on Android/iOS; offline editing is not supported.
+
+Deploy previews only: Explore demo workspace creates fictional sample records in an ephemeral in-memory repository. It does not authenticate, access owner backups, or persist to account storage. Attendance remains disabled. No production demo flag is enabled. Reload or exit discards demo changes.

@@ -1,8 +1,9 @@
 import * as React from "react";
 import { Eye, EyeOff, ArrowRight, ArrowLeft, Mail, LockKeyhole, ShieldCheck, LayoutDashboard, Boxes, ChartNoAxesCombined, CircleAlert, CheckCircle2, LoaderCircle } from "lucide-react";
 import { useAppStore } from "@/lib/store";
-import { emptyDb } from "@/lib/domain";
-import { setRepositoryUser, saveBeforeRestore, replaceLocalWorkspace } from "@/lib/repo";
+import { emptyDb, CORE_IMPLEMENTED } from "@/lib/domain";
+import { createWorkspace, upsertProduct, upsertCustomer } from "@/lib/services";
+import { setRepositoryUser, saveBeforeRestore, replaceLocalWorkspace, startDemoRepository, stopDemoRepository } from "@/lib/repo";
 import { cloudPilotConfigured, authenticate, getIdentity, signOut, readBackup, writeBackup, resendConfirmation, requestPasswordReset, consumeAuthCallback, updateRecoveredPassword, type Identity } from "@/lib/cloud-pilot";
 
 import { AuthRequestError, newPasswordError } from "@/lib/auth-errors";
@@ -13,6 +14,8 @@ type Mode = "signin" | "signup" | "forgot" | "recovery";
 const fieldClass = "h-12 w-full rounded-xl border border-slate-200 bg-white pl-11 pr-3 text-[14px] text-slate-900 outline-none transition focus:border-teal-600 focus:ring-4 focus:ring-teal-600/10 placeholder:text-slate-400";
 export function CloudPilotGate({ children }: { children: React.ReactNode }) {
   const [user, setUser] = React.useState<Identity | null>(null);
+  const [demo, setDemo] = React.useState(false);
+  const demoAllowed = cloudPilotConfigured && import.meta.env.VITE_ENABLE_DEMO === "true";
   const [loading, setLoading] = React.useState(cloudPilotConfigured);
   const [message, setMessage] = React.useState<{ text: string; ok: boolean } | null>(null);
   const [mode, setMode] = React.useState<Mode>("signin");
@@ -72,6 +75,36 @@ export function CloudPilotGate({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(timer);
   }, [resendUntil]);
 
+  async function openDemo() {
+    if (!demoAllowed || busy) return;
+    setBusy(true);
+    try {
+      await signOut();
+      const result = createWorkspace(emptyDb(), {
+        name: "Demo Retail Store", industry: "retail", businessType: "Sole proprietor",
+        country: "India", currency: "INR", timezone: "Asia/Kolkata",
+        brandColors: [], themePreset: "modern", appearance: "light",
+        enabledModules: [...CORE_IMPLEMENTED], ownerName: "Demo Owner",
+      });
+      let db = result.db;
+      for (const [name, cost, price, stock] of [
+        ["Notebook", 45, 80, 40], ["Desk organizer", 140, 249, 15], ["Water bottle", 180, 299, 5],
+      ] as const) {
+        db = upsertProduct(db,{ businessId:result.business.id, name, costPrice:cost, sellingPrice:price, stock, minStock:8, unit:"pcs" }).db;
+      }
+      db = upsertCustomer(db,{businessId:result.business.id,name:"Sample Customer"}).db;
+      const snapshot = {db,currentBusinessId:result.business.id};
+      setRepositoryUser(null); startDemoRepository(snapshot);
+      useAppStore.setState({ ...snapshot, hydrated: true });
+      setPassword(""); setShow(false); setRecoveryToken(""); setDemo(true);
+    } catch { setMessage({text:"Could not open the demo. Try again.",ok:false}); }
+    finally { setBusy(false); }
+  }
+  function exitDemo() {
+    stopDemoRepository();
+    useAppStore.setState({ db: emptyDb(), currentBusinessId:null, hydrated:false });
+    setDemo(false); changeMode("signin");
+  }
   function changeMode(next: Mode) {
     setMode(next); setPassword(""); setConfirm(""); setShow(false); setMessage(null);
     setNeedsVerification(false);
@@ -123,6 +156,13 @@ export function CloudPilotGate({ children }: { children: React.ReactNode }) {
   }
   if (!cloudPilotConfigured) return <>{children}</>;
   if (loading) return <main className="flex min-h-dvh items-center justify-center gap-3 bg-slate-50 text-slate-700"><LoaderCircle className="size-5 animate-spin" /> Checking your account…</main>;
+  if (demo && demoAllowed) return <>
+    <aside className="relative z-50 flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-950 lg:ml-[264px]">
+      <span><strong>Demo workspace</strong> · Fictional data only. Changes disappear when you exit or reload. No cloud access.</span>
+      <button type="button" className="rounded-lg border border-amber-300 bg-white px-3 py-2 font-semibold" onClick={exitDemo}>Exit demo</button>
+    </aside>
+    {children}
+  </>;
   if (user) return <>
     <BackupBar key={user.id} user={user} onExit={async () => {
       await signOut(); setUser(null);
@@ -154,6 +194,7 @@ export function CloudPilotGate({ children }: { children: React.ReactNode }) {
         {(mode==="forgot"||mode==="recovery") && <button type="button" onClick={()=>changeMode("signin")} className="mb-5 flex items-center gap-2 text-sm font-medium text-teal-700"><ArrowLeft className="size-4"/> Back to sign in</button>}
         <h2 className="text-[30px] font-semibold leading-tight tracking-[-0.04em]">{title}</h2>
         <p className="mt-2 text-sm leading-6 text-slate-500">{subtitle}</p>
+        {demoAllowed && (mode==="signin" || mode==="signup") && <button type="button" disabled={busy} onClick={()=>void openDemo()} className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl border border-teal-200 bg-teal-50 px-4 py-3 text-sm font-semibold text-teal-900 disabled:opacity-50"><LayoutDashboard className="size-4"/> Explore demo workspace <ArrowRight className="size-4"/></button>}
         <form onSubmit={submit} className="mt-8 space-y-5">
           {mode!=="recovery" && <label className="block text-sm font-medium">Email address<span className="relative mt-2 block"><Mail className="pointer-events-none absolute left-3.5 top-3.5 size-5 text-slate-400"/><input type="email" autoComplete="email" placeholder="you@company.com" className={fieldClass} value={email} onChange={e=>{setEmail(e.target.value);setNeedsVerification(false);}} required disabled={busy}/></span></label>}
           {mode!=="forgot" && <label className="block text-sm font-medium">{mode==="recovery"?"New password":"Password"}<span className="relative mt-2 block"><LockKeyhole className="pointer-events-none absolute left-3.5 top-3.5 size-5 text-slate-400"/><input type={show?"text":"password"} autoComplete={mode==="signin"?"current-password":"new-password"} minLength={mode==="signin"?1:12} placeholder={mode==="signin"?"Enter password":"At least 12 characters"} className={fieldClass+" pr-12"} value={password} onChange={e=>setPassword(e.target.value)} required disabled={busy}/><button type="button" aria-label={show?"Hide password":"Show password"} onClick={()=>setShow(!show)} className="absolute right-1 top-1 grid size-10 place-items-center rounded-lg text-slate-500 hover:bg-slate-50">{show?<EyeOff className="size-4"/>:<Eye className="size-4"/>}</button></span></label>}
