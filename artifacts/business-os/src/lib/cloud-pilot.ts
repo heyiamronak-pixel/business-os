@@ -1,5 +1,6 @@
 import { emptyDb, type WorkspaceDB } from "./domain";
 import type { PersistedState } from "./repo";
+import { authErrorMessage } from "./auth-errors";
 
 const url = import.meta.env.VITE_SUPABASE_URL?.replace(/\/$/, "");
 const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -36,7 +37,10 @@ async function request(path: string, init: RequestInit = {}, token?: string): Pr
 
 async function auth(path: string, body: object): Promise<Session> {
   const res = await request("/auth/v1/" + path, { method: "POST", body: JSON.stringify(body) });
-  if (!res.ok) throw new Error("Authentication request failed. Check your details and email confirmation, then try again.");
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({})) as { error_code?: string; code?: string };
+    throw new Error(authErrorMessage(body.error_code ?? body.code, res.status));
+  }
   return await res.json() as Session;
 }
 
@@ -76,7 +80,7 @@ export async function authenticate(mode: "signin" | "signup", email: string, pas
   sessionEpoch++;
   const epoch = sessionEpoch;
   storeSession(null);
-  const s = await auth(mode === "signin" ? "token?grant_type=password" : "signup", { email: email.trim().toLowerCase(), password });
+  const s = await auth(mode === "signin" ? "token?grant_type=password" : "signup?redirect_to=" + encodeURIComponent(window.location.origin + "/"), { email: email.trim().toLowerCase(), password });
   if (epoch !== sessionEpoch) throw new Error("Authentication was interrupted.");
   if (!s.access_token || !s.refresh_token) {
     if (mode === "signup") return null;
@@ -86,6 +90,38 @@ export async function authenticate(mode: "signin" | "signup", email: string, pas
   const identity = await getIdentity();
   if (!identity) throw new Error("Could not verify your account.");
   return identity;
+}
+
+export async function resendConfirmation(email: string) {
+  await auth("resend?redirect_to=" + encodeURIComponent(window.location.origin + "/"), { type: "signup", email: email.trim().toLowerCase() });
+}
+
+export async function requestPasswordReset(email: string) {
+  await auth("recover?redirect_to=" + encodeURIComponent(window.location.origin + "/"), { email: email.trim().toLowerCase() });
+}
+
+export function consumeAuthCallback(): { kind: "confirmed" | "recovery" | "error"; token?: string; message?: string } | null {
+  const hash = new URLSearchParams(window.location.hash.slice(1));
+  const query = new URLSearchParams(window.location.search);
+  const type = hash.get("type");
+  const error = hash.get("error_code") ?? query.get("error_code");
+  if (!error && type !== "signup" && type !== "recovery" && !hash.has("access_token")) return null;
+  // Never leave access or refresh tokens in the address bar.
+  const token = hash.get("access_token");
+  window.history.replaceState(null, "", window.location.pathname);
+  if (error) return { kind: "error", message: authErrorMessage(error, 400) };
+  if (type === "recovery" && token) return { kind: "recovery", token };
+  if (type === "signup" && token) return { kind: "confirmed" };
+  return { kind: "error", message: "This email link is incomplete. Request a new link and try again." };
+}
+
+export async function updateRecoveredPassword(token: string, password: string) {
+  const res = await request("/auth/v1/user", { method: "PUT", body: JSON.stringify({ password }) }, token);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({})) as { error_code?: string; code?: string };
+    throw new Error(authErrorMessage(body.error_code ?? body.code, res.status));
+  }
+  await request("/auth/v1/logout?scope=local", { method: "POST" }, token).catch(() => undefined);
 }
 
 export async function signOut() {
