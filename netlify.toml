@@ -14,3 +14,9 @@
   from = "/*"
   to = "/index.html"
   status = 200
+
+# Public client configuration only. Never place a service-role or database credential here.
+# The cloud pilot is intentionally enabled only for deploy previews.
+[context.deploy-preview.environment]
+  VITE_SUPABASE_URL = "https://twyydbgvnyqdbviwrybs.supabase.co"
+  VITE_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_7nIdaTLiBM-1opO3lPFDWw_WsgZDY1d"

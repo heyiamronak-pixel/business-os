@@ -1,6 +1,15 @@
 import { emptyDb, type WorkspaceDB } from "@/lib/domain";
 
 export const STORAGE_KEY = "vestra.os.v1";
+let repositoryUser: string | null = null;
+export function setRepositoryUser(userId: string | null) { repositoryUser = userId; }
+export function repositoryKey() { return repositoryUser ? `${STORAGE_KEY}.account.${repositoryUser}` : STORAGE_KEY; }
+export function saveBeforeRestore(state: PersistedState) {
+  window.localStorage.setItem(`${repositoryKey()}.before-restore`, JSON.stringify(state));
+}
+export function replaceLocalWorkspace(state: PersistedState) {
+  window.localStorage.setItem(repositoryKey(), JSON.stringify(state));
+}
 
 export interface PersistedState {
   db: WorkspaceDB;
@@ -61,7 +70,7 @@ export const localRepository: Repository = {
   load() {
     if (typeof window === "undefined") return { db: emptyDb(), currentBusinessId: null };
     try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
+      const raw = window.localStorage.getItem(repositoryKey());
       if (!raw) return { db: emptyDb(), currentBusinessId: null };
       return migrate(JSON.parse(raw));
     } catch {
@@ -71,13 +80,13 @@ export const localRepository: Repository = {
   save(state) {
     if (typeof window === "undefined") return;
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      window.localStorage.setItem(repositoryKey(), JSON.stringify(state));
     } catch {
       // Quota exceeded — keep working in memory.
     }
   },
   clear() {
     if (typeof window === "undefined") return;
-    window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(repositoryKey());
   },
 };

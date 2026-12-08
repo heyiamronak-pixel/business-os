@@ -97,5 +97,10 @@ jobs:
           if [ "${#test_files[@]}" -gt 0 ]; then
             pnpm --filter @workspace/scripts exec tsx --test "${test_files[@]}"
           fi
+      - name: Verify owner backup RLS on disposable test database
+        env:
+          PGPASSWORD: postgres
+        run: psql -h localhost -U postgres -d business_sutra_test -v ON_ERROR_STOP=1 -f lib/db/migrations/tests/0004_owner_backup_rls_test.sql
+
       - name: Run workspace typecheck and production build
         run: pnpm build
