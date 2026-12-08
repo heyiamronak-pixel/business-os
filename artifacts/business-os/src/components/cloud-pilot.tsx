@@ -6,6 +6,8 @@ import { setRepositoryUser, saveBeforeRestore, replaceLocalWorkspace } from "@/l
 import { cloudPilotConfigured, authenticate, getIdentity, signOut, readBackup, writeBackup, resendConfirmation, requestPasswordReset, consumeAuthCallback, updateRecoveredPassword, type Identity } from "@/lib/cloud-pilot";
 
 import { AuthRequestError, newPasswordError } from "@/lib/auth-errors";
+import { canonicalSnapshot, canEnableAutoBackup } from "@/lib/backup-sync";
+import type { PersistedState } from "@/lib/repo";
 
 type Mode = "signin" | "signup" | "forgot" | "recovery";
 const fieldClass = "h-12 w-full rounded-xl border border-slate-200 bg-white pl-11 pr-3 text-[14px] text-slate-900 outline-none transition focus:border-teal-600 focus:ring-4 focus:ring-teal-600/10 placeholder:text-slate-400";
@@ -159,54 +161,148 @@ export function CloudPilotGate({ children }: { children: React.ReactNode }) {
           {mode==="signin" && <div className="flex justify-end"><button type="button" disabled={busy} onClick={()=>changeMode("forgot")} className="text-sm font-semibold text-teal-700 hover:underline">Forgot password?</button></div>}
           {message && <div role={message.ok?"status":"alert"} className={"flex items-start gap-2 rounded-xl border p-3 text-[13px] leading-5 "+(message.ok?"border-teal-200 bg-teal-50 text-teal-900":"border-rose-200 bg-rose-50 text-rose-800")}>{message.ok?<CheckCircle2 className="mt-0.5 size-4 shrink-0"/>:<CircleAlert className="mt-0.5 size-4 shrink-0"/>}<span>{message.text}</span></div>}
           {emailWait > 0 && <p className="text-xs leading-5 text-slate-500" role="status">Email sending is temporarily limited. Existing confirmation links can still be used. Try a new email request in about {Math.ceil(emailWait/60)} min.</p>}
-          {needsVerification && <button type="button" disabled={busy||remaining>0||emailWait>0} onClick={()=>void resend()} className="w-full rounded-xl border border-teal-200 py-3 text-sm font-semibold text-teal-800 disabled:opacity-50">{remaining>0?"Resend in "+remaining+"s":"Resend verification email"}</button>}
+          {(needsVerification || mode==="signin") && <button type="button" disabled={busy||remaining>0||emailWait>0} onClick={()=>void resend()} className="w-full rounded-xl border border-slate-200 py-2.5 text-xs font-semibold text-teal-800 disabled:opacity-50">{remaining>0?"Resend in "+remaining+"s":"Resend verification email"}</button>}
           <button type="submit" disabled={busy||((mode==="signup"||mode==="forgot")&&emailWait>0)} className="flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-[#16747A] px-4 text-sm font-semibold text-white transition hover:bg-[#105f64] disabled:opacity-60">{busy?<LoaderCircle className="size-4 animate-spin"/>:null}{busy?"Please wait…":mode==="signin"?"Sign in":mode==="signup"?"Create account":mode==="forgot"?"Send reset link":"Update password"}{!busy&&<ArrowRight className="size-4"/>}</button>
         </form>
         {(mode==="signin"||mode==="signup") && <p className="mt-7 text-center text-sm text-slate-500">{mode==="signin"?"New to Business Sutra?":"Already have an account?"} <button type="button" disabled={busy} onClick={()=>changeMode(mode==="signin"?"signup":"signin")} className="font-semibold text-teal-700 hover:underline">{mode==="signin"?"Create account":"Sign in"}</button></p>}
-        <div className="mt-6 flex items-start gap-2 border-t border-slate-100 pt-5 text-xs leading-5 text-slate-500"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-teal-700"/><p>Owner preview · Test data only. Shared team access and automatic sync are not yet enabled.</p></div>
+        <div className="mt-6 flex items-start gap-2 border-t border-slate-100 pt-5 text-xs leading-5 text-slate-500"><ShieldCheck className="mt-0.5 size-4 shrink-0 text-teal-700"/><p>Owner preview · Test data only. Shared team access is not yet enabled. Owner auto-backup is available after sign-in.</p></div>
       </div>
     </section>
   </main>;
 }
 
+function currentSnapshot(): PersistedState {
+  const { db, currentBusinessId } = useAppStore.getState();
+  return { db, currentBusinessId };
+}
+
 function BackupBar({ user, onExit }: { user: Identity; onExit: () => Promise<void> }) {
   const hydrated = useAppStore(s=>s.hydrated);
-  const [revision, setRevision] = React.useState<number | null>(null);
+  const [auto, setAuto] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState("");
-  async function perform(action: "save" | "load" | "exit") {
-    setBusy(true); setMessage("");
+  const [status, setStatus] = React.useState("Manual");
+  const revision = React.useRef<number | null>(null);
+  const baseline = React.useRef<string | null>(null);
+  const locked = React.useRef(false);
+  const active = React.useRef(false);
+  const mounted = React.useRef(true);
+  const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  function cancelTimer() { if (timer.current !== null) { clearTimeout(timer.current); timer.current = null; } }
+  function pause() { active.current = false; cancelTimer(); setAuto(false); setStatus("Manual"); }
+  React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; active.current = false; cancelTimer(); }; }, []);
+
+  async function save(snapshot: PersistedState) {
+    const fingerprint = canonicalSnapshot(snapshot);
+    const next = await writeBackup(user.id, snapshot, revision.current);
+    revision.current = next;
+    baseline.current = fingerprint;
+    return next;
+  }
+
+  React.useEffect(() => {
+    if (!auto || !hydrated) return;
+    let disposed = false;
+    function schedule() {
+      if (!active.current || disposed) return;
+      cancelTimer();
+      timer.current = setTimeout(() => { void flush(); }, 1800);
+    }
+    async function flush() {
+      if (!active.current || disposed) return;
+      if (locked.current) { schedule(); return; }
+      const snapshot = currentSnapshot();
+      if (canonicalSnapshot(snapshot) === baseline.current) return;
+      locked.current = true; setBusy(true); setStatus("Saving…");
+      try {
+        await save(snapshot);
+        if (!disposed && mounted.current) { setStatus("Saved"); setMessage(""); }
+      } catch (e) {
+        active.current = false; cancelTimer();
+        if (!disposed && mounted.current) {
+          setAuto(false); setStatus("Paused");
+          setMessage((e instanceof Error ? e.message : "Cloud backup failed.") + " Your local workspace is retained. Export it before resolving any conflict.");
+        }
+      } finally {
+        locked.current = false;
+        if (!disposed && mounted.current) {
+          setBusy(false);
+          if (active.current && canonicalSnapshot(currentSnapshot()) !== baseline.current) schedule();
+        }
+      }
+    }
+    const unsubscribe = useAppStore.subscribe((state,previous)=>{
+      if (state.db !== previous.db || state.currentBusinessId !== previous.currentBusinessId) {
+        if (active.current) setStatus("Unsaved changes");
+        schedule();
+      }
+    });
+    schedule();
+    return () => { disposed = true; unsubscribe(); cancelTimer(); };
+  }, [auto, hydrated, user.id]);
+
+  async function perform(action: "save" | "load" | "exit" | "auto") {
+    if (locked.current) return;
+    if (action === "auto" && active.current) { pause(); return; }
+    locked.current = true; setBusy(true); setMessage("");
     try {
       if (action === "exit") {
-        if (window.confirm("Sign out? Account-specific local records remain on this device. Save a cloud backup first if needed.")) await onExit();
+        if (window.confirm("Sign out? Local records remain on this device. Export or save changes before leaving.")) {
+          pause(); await onExit();
+        }
         return;
       }
-      const { db, currentBusinessId } = useAppStore.getState();
-      if (action === "save") {
-        const next = await writeBackup(user.id, { db, currentBusinessId }, revision);
-        setRevision(next);
-        setMessage("Cloud backup saved (revision " + next + ").");
+      if (action === "auto") {
+        // Never adopt a remote revision over different local contents.
+        // First require an explicit user decision to restore/export.
+        const remote = await readBackup(user.id);
+        const local = currentSnapshot();
+        if (!canEnableAutoBackup(local, remote?.payload ?? null)) throw new Error("Cloud and local workspaces differ. Export your local backup, then use Load cloud backup to resolve the difference.");
+        revision.current = remote?.revision ?? null;
+        baseline.current = remote ? canonicalSnapshot(remote.payload) : null;
+        if (!remote) await save(local);
+        active.current = true; setAuto(true); setStatus("Saved");
+        setMessage("Automatic owner backup enabled for this session.");
+      } else if (action === "save") {
+        const next = await save(currentSnapshot());
+        setStatus("Saved"); setMessage("Cloud backup saved (revision " + next + ").");
       } else {
         const backup = await readBackup(user.id);
-        if (!backup) { setMessage("No cloud backup exists for this account."); return; }
+        if (!backup) { revision.current=null; baseline.current=null; setMessage("No cloud backup exists for this account."); return; }
         if (!window.confirm("Restore this cloud backup? Your current local workspace will be saved separately on this device before replacement.")) return;
-        saveBeforeRestore({ db, currentBusinessId });
+        saveBeforeRestore(currentSnapshot());
         replaceLocalWorkspace(backup.payload);
         useAppStore.setState({ db: backup.payload.db, currentBusinessId: backup.payload.currentBusinessId ?? backup.payload.db.businesses[0]?.id ?? null });
-        setRevision(backup.revision);
-        setMessage("Cloud backup restored. Previous local state retained in this browser.");
+        revision.current = backup.revision;
+        baseline.current = canonicalSnapshot(backup.payload);
+        setStatus("Saved"); setMessage("Cloud backup restored. Previous local state retained in this browser.");
       }
-    } catch (e) { setMessage(e instanceof Error ? e.message : "Action failed."); }
-    finally { setBusy(false); }
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : "Action failed.");
+      setStatus("Action needed");
+    } finally { locked.current = false; if (mounted.current) setBusy(false); }
   }
-  return <aside className="relative z-50 border-b bg-card px-3 py-2 text-xs text-foreground lg:ml-[264px]">
+  function exportBackup() {
+    try {
+      const data = new Blob([JSON.stringify(currentSnapshot(),null,2)],{type:"application/json"});
+      const url = URL.createObjectURL(data);
+      const link = document.createElement("a"); link.href=url; link.download="business-sutra-backup-"+new Date().toISOString().slice(0,10)+".json";
+      document.body.appendChild(link); link.click(); link.remove(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+      setMessage("Backup export started. Store this file privately; it contains workspace data.");
+    } catch { setMessage("Could not export backup. Please try again."); }
+  }
+  const button = "rounded-lg border border-border bg-background px-3 py-2 font-medium transition hover:bg-muted disabled:opacity-50";
+  return <aside className="relative z-50 border-b border-border bg-card px-4 py-2.5 text-xs text-foreground lg:ml-[264px]">
     <div className="flex flex-wrap items-center gap-2">
-      <span className="mr-auto min-w-0 break-all">Owner pilot · {user.email ?? "Signed in"}</span>
-      <button type="button" disabled={busy||!hydrated} onClick={()=>void perform("save")} className="rounded-lg border px-3 py-2">Save cloud backup</button>
-      <button type="button" disabled={busy||!hydrated} onClick={()=>void perform("load")} className="rounded-lg border px-3 py-2">Load cloud backup</button>
-      <button type="button" disabled={busy} onClick={()=>void perform("exit")} className="rounded-lg border px-3 py-2">Sign out</button>
+      <div className="mr-auto min-w-0"><p className="font-semibold">Cloud workspace <span className="ml-1 rounded-md bg-muted px-2 py-0.5 font-normal">{status}</span></p><p className="mt-0.5 truncate text-muted-foreground">{user.email ?? "Signed in"}</p></div>
+      <button type="button" disabled={busy||!hydrated} onClick={()=>void perform("auto")} className={button}>{auto?"Pause auto-backup":"Enable auto-backup"}</button>
+      <button type="button" disabled={busy||!hydrated||auto} onClick={()=>void perform("save")} className={button}>Save</button>
+      <button type="button" disabled={busy||!hydrated||auto} onClick={()=>void perform("load")} className={button}>Restore</button>
+      <button type="button" disabled={!hydrated} onClick={exportBackup} className={button}>Export JSON</button>
+      <button type="button" disabled={busy} onClick={()=>void perform("exit")} className={button}>Sign out</button>
     </div>
-    <p className="mt-1 text-muted-foreground">Manual backup only. Browser storage is not encrypted; avoid shared devices and real customer data.</p>
-    {message && <p role="status" className="mt-1 font-medium">{message}</p>}
+    <p className="mt-1.5 text-muted-foreground">Owner-only backup, not shared-team sync. Test data only. Unsaved changes may remain local if you close the app.</p>
+    {message && <p role="status" className="mt-1.5 font-medium">{message}</p>}
   </aside>;
 }

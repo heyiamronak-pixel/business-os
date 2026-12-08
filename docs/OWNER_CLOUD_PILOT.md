@@ -6,7 +6,7 @@ The public key is intentionally public; no database password or service-role key
 Unlinked prototype local storage is never uploaded automatically. New local caches are
 namespaced by verified account ID. Session tokens are stored only in sessionStorage.
 Manual save/load supports the signed-in owner's single backup, with revision checks against
-concurrent updates. Restoring first keeps a local pre-restore copy. The app does not auto-sync.
+concurrent updates. Restoring first keeps a local pre-restore copy. Optional session-only owner auto-backup uses debounced writes and stops on conflicts or errors. It never silently adopts a conflicting remote revision. Restore is explicit and retains a previous local copy; JSON export is available. This is not live multi-user synchronization.
 The attendance prototype is disabled in cloud mode because it uses device-global storage.
 
 Release gates remaining: browser sign-up/confirmation and password recovery tests, reliable
