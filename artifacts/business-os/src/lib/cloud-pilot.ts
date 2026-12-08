@@ -1,6 +1,6 @@
 import { emptyDb, type WorkspaceDB } from "./domain";
 import type { PersistedState } from "./repo";
-import { authErrorMessage } from "./auth-errors";
+import { authErrorMessage, AuthRequestError, retryDelaySeconds, newPasswordError } from "./auth-errors";
 
 const url = import.meta.env.VITE_SUPABASE_URL?.replace(/\/$/, "");
 const key = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -39,9 +39,10 @@ async function auth(path: string, body: object): Promise<Session> {
   const res = await request("/auth/v1/" + path, { method: "POST", body: JSON.stringify(body) });
   if (!res.ok) {
     const body = await res.json().catch(() => ({})) as { error_code?: string; code?: string };
-    throw new Error(authErrorMessage(body.error_code ?? body.code, res.status));
+    const code = body.error_code ?? body.code;
+    throw new AuthRequestError(code, res.status, retryDelaySeconds(code, res.status, res.headers.get("Retry-After")));
   }
-  return await res.json() as Session;
+  return await res.json().catch(() => ({})) as Session;
 }
 
 async function validSession(): Promise<Session | null> {
@@ -77,6 +78,7 @@ async function verified(): Promise<{ user: Identity; token: string } | null> {
 export async function getIdentity() { return (await verified())?.user ?? null; }
 
 export async function authenticate(mode: "signin" | "signup", email: string, password: string) {
+  if (mode === "signup") { const error = newPasswordError(password); if (error) throw new Error(error); }
   sessionEpoch++;
   const epoch = sessionEpoch;
   storeSession(null);
@@ -116,6 +118,7 @@ export function consumeAuthCallback(): { kind: "confirmed" | "recovery" | "error
 }
 
 export async function updateRecoveredPassword(token: string, password: string) {
+  const error = newPasswordError(password); if (error) throw new Error(error);
   const res = await request("/auth/v1/user", { method: "PUT", body: JSON.stringify({ password }) }, token);
   if (!res.ok) {
     const body = await res.json().catch(() => ({})) as { error_code?: string; code?: string };
