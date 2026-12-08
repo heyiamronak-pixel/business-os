@@ -118,19 +118,19 @@ BEGIN
  ] LOOP
   EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', table_name);
   EXECUTE format(
-   'CREATE POLICY %I ON public.%I FOR SELECT USING (public.app_is_business_member(business_id))',
+   'CREATE POLICY %I ON public.%I FOR SELECT TO business_sutra_runtime USING (public.app_is_business_member(business_id))',
    table_name || '_select_member', table_name
   );
   EXECUTE format(
-   'CREATE POLICY %I ON public.%I FOR INSERT WITH CHECK (public.app_is_business_member(business_id))',
+   'CREATE POLICY %I ON public.%I FOR INSERT TO business_sutra_runtime WITH CHECK (public.app_is_business_member(business_id))',
    table_name || '_insert_member', table_name
   );
   EXECUTE format(
-   'CREATE POLICY %I ON public.%I FOR UPDATE USING (public.app_is_business_member(business_id)) WITH CHECK (public.app_is_business_member(business_id))',
+   'CREATE POLICY %I ON public.%I FOR UPDATE TO business_sutra_runtime USING (public.app_is_business_member(business_id)) WITH CHECK (public.app_is_business_member(business_id))',
    table_name || '_update_member', table_name
   );
   EXECUTE format(
-   'CREATE POLICY %I ON public.%I FOR DELETE USING (public.app_is_business_member(business_id))',
+   'CREATE POLICY %I ON public.%I FOR DELETE TO business_sutra_runtime USING (public.app_is_business_member(business_id))',
    table_name || '_delete_member', table_name
   );
  END LOOP;
