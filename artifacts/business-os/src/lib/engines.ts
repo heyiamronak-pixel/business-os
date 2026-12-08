@@ -4,6 +4,7 @@ import type {
   Business,
   Campaign,
   Customer,
+  Lead,
   Expense,
   Product,
   Sale,
@@ -12,6 +13,7 @@ import type {
   WorkspaceDB,
 } from "@/lib/domain";
 import { createId, nowIso, roundMoney, startOfDay } from "@/lib/utils";
+import { isLeadFollowUpDue } from "@/lib/lead-utils";
 
 export interface DateRange {
   from: Date;
@@ -32,11 +34,11 @@ export function inRange(iso: string, range: DateRange): boolean {
 }
 
 function salesIn(db: WorkspaceDB, businessId: string, range?: DateRange): Sale[] {
-  return db.sales.filter((s) => s.businessId === businessId && (!range || inRange(s.createdAt, range)));
+  return db.sales.filter((s) => s.businessId === businessId && s.status !== "reversed" && (!range || inRange(s.createdAt, range)));
 }
 
 function expensesIn(db: WorkspaceDB, businessId: string, range?: DateRange): Expense[] {
-  return db.expenses.filter((e) => e.businessId === businessId && (!range || inRange(e.date, range)));
+  return db.expenses.filter((e) => e.businessId === businessId && !e.archived && (!range || inRange(e.date, range)));
 }
 
 export interface FinanceSnapshot {
@@ -56,7 +58,15 @@ export function financeSnapshot(db: WorkspaceDB, businessId: string, range?: Dat
   const sales = salesIn(db, businessId, range);
   const expenses = expensesIn(db, businessId, range);
   const revenue = roundMoney(sales.reduce((s, x) => s + x.total, 0));
-  const cashIn = roundMoney(sales.reduce((s, x) => s + x.paidAmount, 0));
+  const cashMovementSales = db.sales.filter((sale) => sale.businessId === businessId);
+  const cashIn = roundMoney(cashMovementSales.reduce((sum, sale) => {
+    const legacyPayments = sale.payments ?? (sale.paidAmount > 0 ? [{ amount: sale.paidAmount, receivedAt: sale.createdAt }] : []);
+    const received = legacyPayments.filter((payment) => !range || inRange(payment.receivedAt, range))
+      .reduce((value, payment) => value + payment.amount, 0);
+    const refunded = (sale.refunds ?? []).filter((refund) => !range || inRange(refund.refundedAt, range))
+      .reduce((value, refund) => value + refund.amount, 0);
+    return sum + received - refunded;
+  }, 0));
   const outstanding = roundMoney(sales.reduce((s, x) => s + x.outstanding, 0));
   const expenseTotal = roundMoney(expenses.reduce((s, x) => s + x.amount, 0));
   const grossProfit = roundMoney(sales.reduce((s, x) => s + x.grossProfit, 0));
@@ -66,6 +76,112 @@ export function financeSnapshot(db: WorkspaceDB, businessId: string, range?: Dat
   const aov = orderCount ? roundMoney(revenue / orderCount) : 0;
   const unitsSold = sales.reduce((s, x) => s + x.items.reduce((a, i) => a + i.qty, 0), 0);
   return { revenue, cashIn, outstanding, expenses: expenseTotal, grossProfit, netProfit, margin, orderCount, aov, unitsSold };
+}
+
+export type CashbookDirection = "in" | "out";
+export type CashbookEntryType = "sale_receipt" | "sale_refund" | "supplier_payment" | "supplier_refund" | "expense";
+export interface CashbookEntry {
+  id: string;
+  date: string;
+  direction: CashbookDirection;
+  type: CashbookEntryType;
+  amount: number;
+  method: string;
+  reference?: string;
+  party: string;
+  description: string;
+}
+export function cashbookEntries(db: WorkspaceDB, businessId: string, range?: DateRange): CashbookEntry[] {
+  const entries: CashbookEntry[] = [];
+  const included = (date: string) => !range || inRange(date, range);
+  for (const sale of db.sales.filter((item) => item.businessId === businessId)) {
+    const payments = sale.payments ?? (sale.paidAmount > 0 ? [{
+      amount: sale.paidAmount,
+      method: sale.paymentMethod === "credit" ? "other" : sale.paymentMethod,
+      reference: undefined,
+      receivedAt: sale.createdAt,
+    }] : []);
+    for (const payment of payments) {
+      if (!included(payment.receivedAt)) continue;
+      entries.push({
+        id: `sale-payment:${sale.id}:${payment.receivedAt}:${payment.amount}`,
+        date: payment.receivedAt,
+        direction: "in",
+        type: "sale_receipt",
+        amount: roundMoney(payment.amount),
+        method: payment.method ?? "other",
+        reference: payment.reference,
+        party: sale.customerName || "Walk-in customer",
+        description: `Receipt for sale ${sale.id.slice(-7).toUpperCase()}`,
+      });
+    }
+    for (const refund of sale.refunds ?? []) {
+      if (!included(refund.refundedAt)) continue;
+      entries.push({
+        id: `sale-refund:${sale.id}:${refund.id}`,
+        date: refund.refundedAt,
+        direction: "out",
+        type: "sale_refund",
+        amount: roundMoney(refund.amount),
+        method: refund.method,
+        reference: refund.reference,
+        party: sale.customerName || "Walk-in customer",
+        description: `Refund against sale ${sale.id.slice(-7).toUpperCase()}`,
+      });
+    }
+  }
+  for (const purchase of db.purchases.filter((item) => item.businessId === businessId)) {
+    const payments = purchase.payments ?? (purchase.paidAmount > 0 ? [{
+      amount: purchase.paidAmount,
+      method: "other",
+      reference: undefined,
+      paidAt: purchase.createdAt,
+    }] : []);
+    for (const payment of payments) {
+      if (!included(payment.paidAt)) continue;
+      entries.push({
+        id: `purchase-payment:${purchase.id}:${payment.paidAt}:${payment.amount}`,
+        date: payment.paidAt,
+        direction: "out",
+        type: "supplier_payment",
+        amount: roundMoney(payment.amount),
+        method: payment.method ?? "other",
+        reference: payment.reference,
+        party: purchase.supplierName,
+        description: `Supplier payment · ${purchase.supplierReference || purchase.id.slice(-7).toUpperCase()}`,
+      });
+    }
+  }
+  for (const returned of (db.purchaseReturns ?? []).filter((item) => item.businessId === businessId && item.refundAmount > 0 && item.refundMethod)) {
+    if (!included(returned.createdAt)) continue;
+    entries.push({
+      id: `supplier-refund:${returned.id}`,
+      date: returned.createdAt,
+      direction: "in",
+      type: "supplier_refund",
+      amount: roundMoney(returned.refundAmount),
+      method: returned.refundMethod!,
+      reference: returned.refundReference,
+      party: returned.supplierName,
+      description: `Supplier refund against purchase ${returned.purchaseId.slice(-7).toUpperCase()}`,
+    });
+  }
+  for (const expense of db.expenses.filter((item) => item.businessId === businessId && !item.archived)) {
+    const date = new Date(expense.date + "T00:00:00").toISOString();
+    if (!included(date)) continue;
+    entries.push({
+      id: `expense:${expense.id}`,
+      date,
+      direction: "out",
+      type: "expense",
+      amount: roundMoney(expense.amount),
+      method: expense.paymentMethod ?? "other",
+      reference: expense.reference,
+      party: expense.vendor || expense.category,
+      description: `Expense · ${expense.category}`,
+    });
+  }
+  return entries.sort((a, b) => b.date.localeCompare(a.date));
 }
 
 export interface TargetPace {
@@ -213,11 +329,11 @@ export interface CustomerStats {
 }
 
 export function customerStats(db: WorkspaceDB, customer: Customer, now = new Date()): CustomerStats {
-  const sales = db.sales.filter((s) => s.customerId === customer.id);
+  const sales = db.sales.filter((s) => s.customerId === customer.id && s.status !== "reversed");
   const spend = roundMoney(sales.reduce((s, x) => s + x.total, 0));
   const outstanding = roundMoney(sales.reduce((s, x) => s + x.outstanding, 0));
   const lastPurchase = sales[0]?.createdAt;
-  const all = db.sales.filter((s) => s.businessId === customer.businessId);
+  const all = db.sales.filter((s) => s.businessId === customer.businessId && s.status !== "reversed");
   const avg = all.length ? all.reduce((s, x) => s + x.total, 0) / Math.max(1, new Set(all.map((s) => s.customerId).filter(Boolean)).size) : 0;
   const daysSince = lastPurchase ? (now.getTime() - new Date(lastPurchase).getTime()) / 86400000 : 999;
   let segment: CustomerStats["segment"] = "new";
@@ -242,7 +358,7 @@ export function lastNDaysSeries(db: WorkspaceDB, businessId: string, days = 14, 
     d.setDate(d.getDate() - i);
     const key = d.toISOString().slice(0, 10);
     const revenue = db.sales
-      .filter((s) => s.businessId === businessId && s.createdAt.slice(0, 10) === key)
+      .filter((s) => s.businessId === businessId && s.status !== "reversed" && s.createdAt.slice(0, 10) === key)
       .reduce((s, x) => s + x.total, 0);
     const expenses = db.expenses
       .filter((e) => e.businessId === businessId && e.date.slice(0, 10) === key)
@@ -281,6 +397,17 @@ export interface BusinessContext {
   marketing?: MarketingTotals;
   topProducts: ProductProfit[];
   topCustomers: CustomerStats[];
+  followUpCustomers: CustomerStats[];
+  followUpLeads: Lead[];
+  activeLeads: Lead[];
+  procurement: {
+    supplierCount: number;
+    purchaseCount: number;
+    total: number;
+    paid: number;
+    outstanding: number;
+    openCount: number;
+  };
   expenseBreakdown: { category: string; amount: number }[];
   series: DailyPoint[];
   customerCount: number;
@@ -308,11 +435,13 @@ export function buildContext(db: WorkspaceDB, business: Business, now = new Date
   const today = startOfDay(now).toISOString().slice(0, 10);
   const dueToday = tasks.filter((t) => t.dueDate && t.dueDate.slice(0, 10) === today);
   const overdue = tasks.filter((t) => t.dueDate && t.dueDate.slice(0, 10) < today);
-  const unpaid = db.sales.filter((s) => s.businessId === business.id && s.outstanding > 0);
+  const unpaid = db.sales.filter((s) => s.businessId === business.id && s.status !== "reversed" && s.outstanding > 0);
   const campaigns = db.campaigns.filter((c) => c.businessId === business.id && inRange(c.date, range));
   const monthSales = salesIn(db, business.id, range);
   const customers = db.customers.filter((c) => c.businessId === business.id);
   const stats = customers.map((c) => customerStats(db, c, now)).sort((a, b) => b.spend - a.spend);
+  const followUpLeads = db.leads.filter((lead) => lead.businessId === business.id && isLeadFollowUpDue(lead, now));
+  const activeLeads = db.leads.filter((lead) => lead.businessId === business.id && lead.stage !== "won" && lead.stage !== "lost");
   const expenseBreakdownMap = new Map<string, number>();
   for (const e of expensesIn(db, business.id, range)) {
     expenseBreakdownMap.set(e.category, roundMoney((expenseBreakdownMap.get(e.category) ?? 0) + e.amount));
@@ -338,6 +467,23 @@ export function buildContext(db: WorkspaceDB, business: Business, now = new Date
     marketing: campaigns.length ? marketingTotals(campaigns) : undefined,
     topProducts: productProfits(monthSales).slice(0, 5),
     topCustomers: stats.slice(0, 5),
+    followUpCustomers: stats
+      .filter((customer) => customer.segment === "follow_up" || customer.segment === "inactive" || customer.outstanding > 0)
+      .sort((a, b) => b.outstanding - a.outstanding || b.spend - a.spend),
+    followUpLeads,
+    activeLeads,
+    procurement: (() => {
+      const suppliers = db.suppliers.filter((supplier) => supplier.businessId === business.id);
+      const purchases = db.purchases.filter((purchase) => purchase.businessId === business.id);
+      return {
+        supplierCount: suppliers.length,
+        purchaseCount: purchases.length,
+        total: roundMoney(purchases.reduce((sum, purchase) => sum + purchase.total, 0)),
+        paid: roundMoney(purchases.reduce((sum, purchase) => sum + purchase.paidAmount, 0)),
+        outstanding: roundMoney(purchases.reduce((sum, purchase) => sum + purchase.balance, 0)),
+        openCount: purchases.filter((purchase) => purchase.balance > 0).length,
+      };
+    })(),
     expenseBreakdown: Array.from(expenseBreakdownMap.entries())
       .map(([category, amount]) => ({ category, amount }))
       .sort((a, b) => b.amount - a.amount),
@@ -422,6 +568,15 @@ export function deriveInsights(ctx: BusinessContext): Insight[] {
       tone: "warn",
       title: `${p.name} is selling through`,
       body: `${p.name} has reached its minimum stock level (${p.stock} ${p.unit} left, minimum ${p.minStock}).`,
+    });
+  }
+
+  if (ctx.procurement.outstanding > 0) {
+    insights.push({
+      id: "supplier-payables",
+      tone: "warn",
+      title: "Supplier payments are outstanding",
+      body: `${fmt(ctx.procurement.outstanding, ctx)} remains payable across ${ctx.procurement.openCount} purchases.`,
     });
   }
 
@@ -537,6 +692,16 @@ export function deriveActions(ctx: BusinessContext): ActionItem[] {
       entityId: t.id,
     });
   }
+  if (ctx.procurement.outstanding > 0) {
+    actions.push({
+      id: "supplier-payables",
+      severity: "medium",
+      title: `Review ${ctx.procurement.openCount} open supplier purchases`,
+      body: `${fmt(ctx.procurement.outstanding, ctx)} payable across recorded purchases.`,
+      href: "/purchases",
+      cta: "Review payables",
+    });
+  }
   if (ctx.target && !ctx.target.onTrack) {
     actions.push({
       id: "pace",
@@ -557,7 +722,7 @@ export function deriveActions(ctx: BusinessContext): ActionItem[] {
       cta: "Review",
     });
   }
-  for (const c of ctx.topCustomers.filter((x) => x.segment === "follow_up").slice(0, 5)) {
+  for (const c of ctx.followUpCustomers.slice(0, 5)) {
     actions.push({
       id: `follow-${c.customer.id}`,
       severity: "low",
@@ -633,6 +798,27 @@ export function deriveNotifications(ctx: BusinessContext): AppNotification[] {
       actionLabel: "Update",
     });
   }
+  for (const lead of ctx.followUpLeads) {
+    push({
+      key: `lead-followup:${lead.id}`,
+      type: "customer_followup",
+      title: `Lead follow-up due: ${lead.name}`,
+      body: lead.company ? `Follow up with ${lead.company}.` : "This lead has a follow-up scheduled.",
+      href: "/leads",
+      actionLabel: "Open lead",
+    });
+  }
+  for (const item of ctx.followUpCustomers.slice(0, 5)) {
+    const customer = item.customer;
+    push({
+      key: `customer-followup:${customer.id}`,
+      type: "customer_followup",
+      title: `Customer follow-up: ${customer.name}`,
+      body: item.outstanding > 0 ? `Outstanding balance: ${fmt(item.outstanding, ctx)}.` : "Review this customer relationship and plan the next touchpoint.",
+      href: "/customers",
+      actionLabel: "View customer",
+    });
+  }
   if (ctx.target && !ctx.target.onTrack && ctx.target.pct < 90) {
     push({
       key: `target:${ctx.target.target.id}:${ctx.period.label}`,
@@ -686,39 +872,198 @@ export interface AdvisorReply {
 }
 
 const ADVISOR_PROMPTS = [
-  "Analyze my business",
-  "Why is my profit falling?",
+  "Give me a business health summary",
+  "Show this month's sales performance",
+  "How much customer payment is pending?",
+  "Which products are low or out of stock?",
   "Which product makes the most profit?",
-  "Where am I losing money?",
+  "How are my marketing campaigns performing?",
+  "Show supplier payments and purchase balance",
   "Which customers need follow-up?",
+  "Which leads need follow-up?",
+  "What is the value of my active sales pipeline?",
   "What should I focus on today?",
   "Will I hit my revenue target?",
-  "What is causing my costs to increase?",
+  "Why is my profit falling?",
+  "Where am I losing money?",
+  "Aaj mujhe kis par focus karna chahiye?",
+  "Kitna customer payment lena baaki hai?",
+  "Mera stock kahan kam ho raha hai?",
 ];
 
 export { ADVISOR_PROMPTS };
 
+function salesSummary(ctx: BusinessContext, question: string): AdvisorReply {
+  const facts = [
+    `Booked revenue: ${fmt(ctx.kpis.revenue, ctx)} across ${ctx.kpis.orderCount} sales.`,
+    `Cash collected: ${fmt(ctx.kpis.cashIn, ctx)}; customer balances outstanding: ${fmt(ctx.kpis.outstanding, ctx)}.`,
+    `Average order value: ${fmt(ctx.kpis.aov, ctx)} across ${ctx.kpis.orderCount} orders.`,
+    `Units sold: ${ctx.kpis.unitsSold}.`,
+  ];
+  const calculations = ctx.previous ? [
+    `Revenue versus previous month: ${delta(ctx.kpis.revenue, ctx.previous.revenue, ctx)}.`,
+    `Order count: ${ctx.kpis.orderCount} now versus ${ctx.previous.orderCount} previously.`,
+  ] : [`No previous month comparison is available yet.`];
+  const recommendations: string[] = [];
+  if (ctx.kpis.outstanding > 0) recommendations.push(`Follow up on ${fmt(ctx.kpis.outstanding, ctx)} in unpaid customer balances.`);
+  if (ctx.kpis.orderCount > 0 && ctx.kpis.aov > 0) recommendations.push(`Use ${fmt(ctx.kpis.aov, ctx)} as the current average order benchmark; test bundles or add-ons to improve it.`);
+  if (!ctx.kpis.orderCount) recommendations.push("Record sales against products and customers to build a reliable sales trend.");
+  return { question, facts, calculations, recommendations };
+}
+
+function collectionAdvice(ctx: BusinessContext, question: string): AdvisorReply {
+  const facts = [
+    `Customer receivables: ${fmt(ctx.payments.amount, ctx)} across ${ctx.payments.count} unpaid or partially paid sales.`,
+    `Cash received this month: ${fmt(ctx.kpis.cashIn, ctx)} from ${fmt(ctx.kpis.revenue, ctx)} in booked sales.`,
+  ];
+  const calculations = [
+    `Collection ratio this month: ${ctx.kpis.revenue > 0 ? ((ctx.kpis.cashIn / ctx.kpis.revenue) * 100).toFixed(1) : "0.0"}% of booked revenue.`,
+  ];
+  if (ctx.procurement.outstanding > 0) {
+    facts.push(`Supplier payables: ${fmt(ctx.procurement.outstanding, ctx)} across ${ctx.procurement.openCount} open purchases.`);
+  }
+  const recommendations = ctx.payments.count
+    ? ["Open Sales and contact customers with the oldest outstanding balances first.", "Record each collection against the correct sale so the balance and reports stay accurate."]
+    : ["No unpaid customer sales are currently recorded."];
+  return { question, facts, calculations, recommendations };
+}
+
+function inventoryAdvice(ctx: BusinessContext, question: string): AdvisorReply {
+  const facts = [
+    `${ctx.productCount} active products are in the catalogue.`,
+    `${ctx.stock.out.length} products are out of stock and ${ctx.stock.low.length} are at or below minimum stock.`,
+  ];
+  const calculations: string[] = [];
+  const recommendations: string[] = [];
+  if (ctx.stock.out.length) {
+    facts.push(`Out of stock: ${ctx.stock.out.slice(0, 5).map((product) => product.name).join(", ")}.`);
+    recommendations.push("Prioritise out-of-stock items that have recent sales before ordering slower products.");
+  }
+  if (ctx.stock.low.length) {
+    facts.push(`Low stock: ${ctx.stock.low.slice(0, 5).map((product) => `${product.name} (${product.stock} left; minimum ${product.minStock})`).join("; ")}.`);
+    recommendations.push("Use Purchases to record confirmed supplier orders; stock will update when goods are received.");
+  }
+  if (!recommendations.length) recommendations.push("No stock alerts are active. Review stock levels after each goods receipt and sale.");
+  return { question, facts, calculations, recommendations };
+}
+
+function leadAdvice(ctx: BusinessContext, question: string): AdvisorReply {
+  const value = ctx.activeLeads.reduce((sum, lead) => sum + lead.value, 0);
+  const facts = [
+    `${ctx.activeLeads.length} active leads in the pipeline, with a combined potential value of ${fmt(value, ctx)}.`,
+    ctx.followUpLeads.length
+      ? `Follow-up due: ${ctx.followUpLeads.slice(0, 6).map((lead) => lead.name + (lead.company ? ' (' + lead.company + ')' : '')).join(', ')}.`
+      : "No open lead follow-ups are due right now.",
+  ];
+  const recommendations = ctx.followUpLeads.length
+    ? ["Contact leads with due follow-ups first, then record the outcome and set the next follow-up date."]
+    : ["Review New and Proposal stage leads and set a specific next follow-up date for each active opportunity."];
+  return { question, facts, calculations: [], recommendations };
+}
+
+function marketingAdvice(ctx: BusinessContext, question: string): AdvisorReply {
+  if (!ctx.marketing) {
+    return {
+      question,
+      facts: ["No marketing campaign metrics are recorded for the current month."],
+      calculations: [],
+      recommendations: ["Add campaign spend, impressions, clicks, leads, customers and attributed revenue in Marketing before judging performance."],
+    };
+  }
+  const m = ctx.marketing;
+  return {
+    question,
+    facts: [
+      `Spend ${fmt(m.spend, ctx)}; attributed revenue ${fmt(m.revenue, ctx)}.`,
+      `${m.impressions} impressions, ${m.clicks} clicks, ${m.leads} leads and ${m.customers} attributed customers.`,
+    ],
+    calculations: [
+      `CTR: ${m.ctr === null ? "not available" : m.ctr.toFixed(2) + "%"}; CPL: ${m.cpl === null ? "not available" : fmt(m.cpl, ctx)}; CAC: ${m.cac === null ? "not available" : fmt(m.cac, ctx)}.`,
+      `ROAS: ${m.roas === null ? "not available" : m.roas.toFixed(2) + "x"}.`,
+    ],
+    recommendations: m.leads === 0
+      ? ["Check tracking and campaign lead capture before increasing spend."]
+      : m.roas !== null && m.roas < 1
+        ? ["Break results down by campaign and channel; reduce spend only after checking lead quality and the attribution window."]
+        : ["Compare cost per lead and lead-to-customer conversion by channel, then move budget toward the source with the best qualified outcomes."],
+  };
+}
+
+function procurementAdvice(ctx: BusinessContext, question: string): AdvisorReply {
+  const p = ctx.procurement;
+  if (!p.purchaseCount) {
+    return {
+      question,
+      facts: [`${p.supplierCount} suppliers are saved, but no purchases have been recorded yet.`],
+      calculations: [],
+      recommendations: ["Record goods receipts in Purchases to increase stock and track supplier payments. Do not add received stock manually as well, or it may be counted twice."],
+    };
+  }
+  return {
+    question,
+    facts: [
+      `${p.purchaseCount} purchase records worth ${fmt(p.total, ctx)}.`,
+      `Paid to suppliers: ${fmt(p.paid, ctx)}; outstanding: ${fmt(p.outstanding, ctx)} across ${p.openCount} open purchases.`,
+      `${p.supplierCount} suppliers on file.`,
+    ],
+    calculations: [
+      `Supplier payment ratio: ${p.total > 0 ? ((p.paid / p.total) * 100).toFixed(1) : "0.0"}%.`,
+    ],
+    recommendations: p.outstanding > 0
+      ? ["Review the open purchase records and agree payment dates with suppliers before making a payment."]
+      : ["All recorded purchases are settled. Keep recording each goods receipt against its supplier for a complete stock and payable trail."],
+  };
+}
+
 export function advise(question: string, ctx: BusinessContext): AdvisorReply {
-  const q = question.toLowerCase();
-  if (q.includes("profit falling") || q.includes("profit fall") || (q.includes("why") && q.includes("profit"))) {
+  const q = question.toLowerCase().normalize("NFKC").replace(/\s+/g, " ").trim();
+  if (!q) return {
+    question,
+    facts: [],
+    calculations: [],
+    recommendations: ["Ask about sales, profit, collections, stock, customers, marketing, purchases or today's priorities."],
+  };
+
+  // Rule-based intent routing remains deterministic until a hosted AI provider
+  // is connected. Include common Hindi/Hinglish terms because operators rarely
+  // phrase every business question in formal English.
+  if (/(purchase|supplier|vendor|payable|maal mang|khareed|kharid|supplier ko|vendor ko)/.test(q)) {
+    return procurementAdvice(ctx, question);
+  }
+  if (/(collection|collect|outstanding|unpaid|receivable|payment due|payment lena|lena baaki|udhaar|paise lene|payment pending)/.test(q)) {
+    return collectionAdvice(ctx, question);
+  }
+  if (/(stock|inventory|reorder|restock|out of stock|low stock|maal kitna|stock kitna)/.test(q)) {
+    return inventoryAdvice(ctx, question);
+  }
+  if (/(lead follow.?up|which leads|leads need|sales pipeline|prospect|enquir|pipeline value)/.test(q)) {
+    return leadAdvice(ctx, question);
+  }
+  if (/(marketing|campaign|ads|ad spend|roas|cpl|cac|lead|advertising|facebook|google ad)/.test(q)) {
+    return marketingAdvice(ctx, question);
+  }
+  if (/(sales|sale|revenue|bikri|kitni sale|kitna revenue|average order|aov)/.test(q)) {
+    return salesSummary(ctx, question);
+  }
+  if (q.includes("profit falling") || q.includes("profit fall") || (q.includes("why") && q.includes("profit")) || q.includes("munafa kyu")) {
     return profitWhy(ctx, question);
   }
-  if (q.includes("which product") || q.includes("most profit") || q.includes("best product")) {
+  if (q.includes("which product") || q.includes("most profit") || q.includes("best product") || q.includes("sabse profitable")) {
     return productBest(ctx, question);
   }
-  if (q.includes("losing money") || q.includes("where am i losing")) {
+  if (q.includes("losing money") || q.includes("where am i losing") || q.includes("loss kaha")) {
     return losingMoney(ctx, question);
   }
-  if (q.includes("follow-up") || q.includes("follow up") || q.includes("which customers")) {
+  if (q.includes("follow-up") || q.includes("follow up") || q.includes("which customers") || q.includes("customer kisko call")) {
     return customersNeed(ctx, question);
   }
-  if (q.includes("focus") || q.includes("today")) {
+  if (q.includes("focus") || q.includes("today") || q.includes("aaj kya")) {
     return focusToday(ctx, question);
   }
-  if (q.includes("hit") && q.includes("target") || q.includes("will i hit") || q.includes("revenue target")) {
+  if ((q.includes("hit") && q.includes("target")) || q.includes("will i hit") || q.includes("revenue target") || q.includes("target achieve")) {
     return targetOutlook(ctx, question);
   }
-  if (q.includes("cost") && (q.includes("increase") || q.includes("rising") || q.includes("causing"))) {
+  if (q.includes("cost") && (q.includes("increase") || q.includes("rising") || q.includes("causing")) || q.includes("kharcha")) {
     return costDrivers(ctx, question);
   }
   return analyze(ctx, question);
@@ -845,7 +1190,7 @@ function losingMoney(ctx: BusinessContext, question: string): AdvisorReply {
 }
 
 function customersNeed(ctx: BusinessContext, question: string): AdvisorReply {
-  const follow = ctx.topCustomers.filter((c) => c.segment === "follow_up" || c.outstanding > 0 || c.segment === "inactive");
+  const follow = ctx.followUpCustomers;
   if (!follow.length) {
     return {
       question,

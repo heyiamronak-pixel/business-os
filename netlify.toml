@@ -1,0 +1,23 @@
+[build]
+  command = "PORT=23821 BASE_PATH=/ pnpm build"
+  publish = "artifacts/business-os/dist/public/client"
+
+[build.environment]
+  NODE_VERSION = "22"
+  PORT = "23821"
+  BASE_PATH = "/"
+
+[functions]
+  directory = "netlify/functions"
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# Public client configuration only. Never place a service-role or database credential here.
+# The cloud pilot is intentionally enabled only for deploy previews.
+[context.deploy-preview.environment]
+  VITE_ENABLE_DEMO = "true"
+  VITE_SUPABASE_URL = "https://twyydbgvnyqdbviwrybs.supabase.co"
+  VITE_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_7nIdaTLiBM-1opO3lPFDWw_WsgZDY1d"
